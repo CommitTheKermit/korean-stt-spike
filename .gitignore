@@ -9,6 +9,13 @@ wheels/
 # Virtual environments
 .venv
 
+# Node / web
+node_modules/
+web/dist/
+
+# Playwright 임시 산출물
+.playwright-mcp/
+
 # secrets & artifacts
 .env
 out/
