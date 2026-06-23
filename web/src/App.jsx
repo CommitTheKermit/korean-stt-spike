@@ -163,7 +163,6 @@ export default function App() {
   const T = THEMES[variant] || THEMES.A
   const recActive = recording && !paused
   const timer = pad(Math.floor(elapsed / 60)) + ':' + pad(elapsed % 60)
-  const centi = pad((elapsed * 37) % 100)
 
   const waveBars = []
   for (let i = 0; i < 54; i++) {
@@ -370,7 +369,7 @@ export default function App() {
               <div style={{ fontFamily: MONO, fontSize: 10, letterSpacing: '1px', color: 'var(--textFaint)', whiteSpace: 'nowrap' }}>INPUT · 브라우저 마이크</div>
             </div>
 
-            <div style={{ fontFamily: MONO, fontSize: 68, fontWeight: 700, letterSpacing: '1px', lineHeight: 1, margin: '6px 0 4px' }}>{timer}<span style={{ fontSize: 22, color: 'var(--textDim)', marginLeft: 6 }}>.{centi}</span></div>
+            <div style={{ fontFamily: MONO, fontSize: 68, fontWeight: 700, letterSpacing: '1px', lineHeight: 1, margin: '6px 0 4px' }}>{timer}</div>
 
             <div style={{ height: 128, display: 'flex', alignItems: 'center', gap: 2, margin: '22px 0 28px', padding: '0 2px', borderLeft: '1px solid var(--border)', borderRight: '1px solid var(--border)' }}>
               {waveBars.map((b, i) => (
