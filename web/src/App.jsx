@@ -8,10 +8,13 @@ const THEMES = {
   C: { bg:'#cdd2cf', bg2:'#dde1dd', panel:'#f1f2ee', panelAlt:'#e7e9e3', border:'#b3b9af', borderStrong:'#969c90', accent:'#a8792a', accentText:'#f8f4ec', accentSoft:'rgba(168,121,42,0.12)', accent2:'#43423c', text:'#322f28', textDim:'#73706a', textFaint:'#a09c92', good:'#2f7d56', bad:'#b23a32', brand:'VICTORIA // EMBER' },
 }
 
+// 한국어(다국어) 지원 faster-whisper 모델. (.en/distil 영어전용 제외)
+const FW_MODELS = ['tiny', 'base', 'small', 'medium', 'large-v2', 'large-v3', 'large-v3-turbo']
+const DEFAULT_MODELS = ['base', 'large-v3', 'large-v3-turbo']
+
 const pad = (n) => String(n).padStart(2, '0')
 
 // CER(문자 오류율): transcribe.py 의 normalize/cer 를 JS 로 포팅.
-// 공백·문장부호 제거 후(한글/숫자/문자는 유지) 편집거리 / 정답 길이.
 const normalize = (s) => s.replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase()
 const cerCalc = (hyp, ref) => {
   const h = normalize(hyp), r = normalize(ref)
@@ -28,11 +31,6 @@ const cerCalc = (hyp, ref) => {
   return prev[r.length] / r.length
 }
 
-const ENGINE_META = {
-  fw: { name: 'faster-whisper', tag: 'LOCAL', tagColor: 'var(--accent2)' },
-  openai: { name: 'gpt-4o-transcribe', tag: 'CLOUD', tagColor: 'var(--textFaint)' },
-}
-
 export default function App() {
   const [variant, setVariant] = useState('A')
   const [step, setStep] = useState(0)
@@ -41,20 +39,22 @@ export default function App() {
   const [elapsed, setElapsed] = useState(0)
   const [summaryTab, setSummaryTab] = useState('split')
 
-  // 오디오 / 변환 상태
   const [audioBlob, setAudioBlob] = useState(null)
   const [audioName, setAudioName] = useState('')
   const [audioUrl, setAudioUrl] = useState('')
   const [micError, setMicError] = useState('')
-  const [engineStatus, setEngineStatus] = useState({}) // { fw:'loading'|'done'|'error', openai:... }
-  const [results, setResults] = useState({})           // { fw:{text,seconds,chars}|{error}, openai:... }
+
+  // 모델 비교 상태
+  const [selectedModels, setSelectedModels] = useState(DEFAULT_MODELS)
+  const [ranModels, setRanModels] = useState([])     // 실제 변환 실행한 모델(렌더 순서 고정)
+  const [status, setStatus] = useState({})           // { [model]: 'loading'|'done'|'error' }
+  const [results, setResults] = useState({})         // { [model]: {text,seconds,chars}|{error} }
   const [reference, setReference] = useState('')
 
   const mrRef = useRef(null)
   const chunksRef = useRef([])
   const streamRef = useRef(null)
 
-  // 녹음 경과 타이머
   useEffect(() => {
     const timer = setInterval(() => {
       setRecording((rec) => {
@@ -118,9 +118,14 @@ export default function App() {
     setAudioUrl((prev) => { if (prev) URL.revokeObjectURL(prev); return URL.createObjectURL(f) })
   }
 
-  const transcribeEngine = async (engine) => {
+  const toggleModel = (m) => {
+    setSelectedModels((cur) => cur.includes(m) ? cur.filter((x) => x !== m) : [...cur, m])
+  }
+
+  const transcribeModel = async (model) => {
     const fd = new FormData()
-    fd.append('engine', engine)
+    fd.append('engine', 'fw')
+    fd.append('model', model)
     fd.append('file', audioBlob, audioName || 'recording.webm')
     try {
       const r = await fetch('/api/transcribe', { method: 'POST', body: fd })
@@ -130,26 +135,30 @@ export default function App() {
         throw new Error(detail)
       }
       const data = await r.json()
-      setResults((p) => ({ ...p, [engine]: data }))
-      setEngineStatus((p) => ({ ...p, [engine]: 'done' }))
+      setResults((p) => ({ ...p, [model]: data }))
+      setStatus((p) => ({ ...p, [model]: 'done' }))
     } catch (e) {
-      setResults((p) => ({ ...p, [engine]: { error: e && e.message ? e.message : String(e) } }))
-      setEngineStatus((p) => ({ ...p, [engine]: 'error' }))
+      setResults((p) => ({ ...p, [model]: { error: e && e.message ? e.message : String(e) } }))
+      setStatus((p) => ({ ...p, [model]: 'error' }))
     }
   }
 
-  const startTranscribe = () => {
+  const runTranscribe = () => {
     if (!audioBlob) return
+    const run = FW_MODELS.filter((m) => selectedModels.includes(m)) // 표시 순서 고정
+    if (run.length === 0) return
+    setRanModels(run)
     setResults({})
-    setEngineStatus({ fw: 'loading', openai: 'loading' })
-    transcribeEngine('fw')
-    transcribeEngine('openai')
+    const st = {}
+    run.forEach((m) => { st[m] = 'loading' })
+    setStatus(st)
+    run.forEach((m) => transcribeModel(m))
   }
 
   const goConvert = () => {
     if (recording) stopRec()
     goStep(1)
-    if (audioBlob) startTranscribe()
+    if (audioBlob) runTranscribe()
   }
 
   const T = THEMES[variant] || THEMES.A
@@ -192,7 +201,21 @@ export default function App() {
   const sumCols = summaryTab === 'split' ? '1fr 1fr' : '1fr'
 
   const recStatus = paused ? '일시정지됨' : (recording ? '녹음 중' : '녹음 대기')
-  const hasResults = !!(results.fw || results.openai)
+  const hasResults = ranModels.some((m) => results[m])
+  const gridCols = 'repeat(auto-fit, minmax(280px, 1fr))'
+
+  // 비교 단계: reference 가 있으면 CER 최저 모델을 best 로
+  let bestModel = null
+  if (reference.trim()) {
+    let lo = Infinity
+    ranModels.forEach((m) => {
+      const res = results[m]
+      if (res && !res.error) {
+        const c = cerCalc(res.text, reference)
+        if (c != null && c < lo) { lo = c; bestModel = m }
+      }
+    })
+  }
 
   const rootStyle = {
     '--bg': T.bg, '--bg2': T.bg2, '--panel': T.panel, '--panelAlt': T.panelAlt,
@@ -207,44 +230,47 @@ export default function App() {
 
   const noiseUrl = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E")`
 
-  // 변환 단계 엔진 카드
-  const EngineConvertCard = ({ engine }) => {
-    const meta = ENGINE_META[engine]
-    const status = engineStatus[engine]
-    const res = results[engine]
-    const failed = status === 'error'
+  const ModelBadge = ({ model }) => (
+    <span style={{ fontFamily: MONO, fontSize: 9, letterSpacing: '1px', padding: '3px 7px', border: '1px solid var(--accent2)', color: 'var(--accent2)' }}>{model}</span>
+  )
+
+  // 변환 단계 카드
+  const ConvertCard = ({ model }) => {
+    const st = status[model]
+    const res = results[model]
+    const failed = st === 'error'
     return (
-      <div style={{ background: 'var(--panel)', border: `1px solid ${failed ? 'var(--bad)' : 'var(--border)'}`, padding: 24 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 20 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}><span style={{ fontWeight: 700, fontSize: 15 }}>{meta.name}</span><span style={{ fontFamily: MONO, fontSize: 9, letterSpacing: '1px', padding: '3px 7px', border: `1px solid ${meta.tagColor}`, color: meta.tagColor }}>{meta.tag}</span></div>
-          <span style={{ fontFamily: MONO, fontSize: 11, fontWeight: 700, color: failed ? 'var(--bad)' : (status === 'done' ? 'var(--good)' : 'var(--accent)') }}>{failed ? 'FAILED' : (status === 'done' ? 'DONE' : '변환 중')}</span>
+      <div style={{ background: 'var(--panel)', border: `1px solid ${failed ? 'var(--bad)' : 'var(--border)'}`, padding: 22 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 18 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}><span style={{ fontWeight: 700, fontSize: 14, whiteSpace: 'nowrap' }}>faster-whisper</span><ModelBadge model={model} /></div>
+          <span style={{ fontFamily: MONO, fontSize: 11, fontWeight: 700, color: failed ? 'var(--bad)' : (st === 'done' ? 'var(--good)' : 'var(--accent)') }}>{failed ? 'FAILED' : (st === 'done' ? 'DONE' : '변환 중')}</span>
         </div>
 
         {failed ? (
           <div>
-            <div style={{ border: '1px solid var(--bad)', background: 'var(--accentSoft)', padding: 16, marginBottom: 16 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 9, color: 'var(--bad)', fontWeight: 700, fontSize: 13, marginBottom: 8 }}><span style={{ width: 18, height: 18, border: '1.5px solid var(--bad)', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11 }}>!</span>변환 실패</div>
-              <div style={{ fontFamily: MONO, fontSize: 10.5, color: 'var(--textDim)', lineHeight: 1.8, wordBreak: 'break-word' }}>{res && res.error}</div>
+            <div style={{ border: '1px solid var(--bad)', background: 'var(--accentSoft)', padding: 14, marginBottom: 14 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--bad)', fontWeight: 700, fontSize: 12.5, marginBottom: 6 }}><span style={{ width: 16, height: 16, border: '1.5px solid var(--bad)', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 10 }}>!</span>변환 실패</div>
+              <div style={{ fontFamily: MONO, fontSize: 10, color: 'var(--textDim)', lineHeight: 1.7, wordBreak: 'break-word' }}>{res && res.error}</div>
             </div>
-            <button onClick={() => { setEngineStatus((p) => ({ ...p, [engine]: 'loading' })); transcribeEngine(engine) }} style={{ cursor: 'pointer', width: '100%', padding: 11, background: 'transparent', border: '1px solid var(--bad)', color: 'var(--bad)', fontFamily: MONO, fontSize: 11, letterSpacing: '1px' }}>↻ 다시 시도</button>
+            <button onClick={() => { setStatus((p) => ({ ...p, [model]: 'loading' })); transcribeModel(model) }} style={{ cursor: 'pointer', width: '100%', padding: 10, background: 'transparent', border: '1px solid var(--bad)', color: 'var(--bad)', fontFamily: MONO, fontSize: 11, letterSpacing: '1px' }}>↻ 다시 시도</button>
           </div>
-        ) : status === 'done' ? (
+        ) : st === 'done' ? (
           <div>
-            <div style={{ height: 8, background: 'var(--bg2)', border: '1px solid var(--border)', marginBottom: 16 }}>
+            <div style={{ height: 8, background: 'var(--bg2)', border: '1px solid var(--border)', marginBottom: 14 }}>
               <div style={{ height: '100%', width: '100%', background: 'var(--accent)' }} />
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontFamily: MONO, fontSize: 11, color: 'var(--good)', marginBottom: 14 }}><span style={{ width: 14, height: 14, border: '1px solid var(--good)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 9 }}>✓</span>변환 완료 · {res.seconds}초 · {res.chars}자</div>
-            <div style={{ fontSize: 12.5, lineHeight: 1.8, color: 'var(--textDim)', maxHeight: 120, overflow: 'auto', padding: '10px 12px', background: 'var(--bg2)', border: '1px solid var(--border)' }}>{res.text || '(빈 결과)'}</div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontFamily: MONO, fontSize: 11, color: 'var(--good)', marginBottom: 12 }}><span style={{ width: 14, height: 14, border: '1px solid var(--good)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 9 }}>✓</span>{res.seconds}초 · {res.chars}자</div>
+            <div style={{ fontSize: 12, lineHeight: 1.75, color: 'var(--textDim)', maxHeight: 110, overflow: 'auto', padding: '10px 12px', background: 'var(--bg2)', border: '1px solid var(--border)' }}>{res.text || '(빈 결과)'}</div>
           </div>
         ) : (
           <div>
-            <div className="bar-track" style={{ height: 8, background: 'var(--bg2)', border: '1px solid var(--border)', marginBottom: 16 }}>
+            <div className="bar-track" style={{ height: 8, background: 'var(--bg2)', border: '1px solid var(--border)', marginBottom: 14 }}>
               <div className="bar-move" />
             </div>
-            <div style={{ fontFamily: MONO, fontSize: 10.5, color: 'var(--textDim)', lineHeight: 1.9 }}>
+            <div style={{ fontFamily: MONO, fontSize: 10, color: 'var(--textDim)', lineHeight: 1.9 }}>
               <div>▸ 오디오 업로드 완료</div>
-              <div style={{ color: 'var(--accent)' }}>▸ {engine === 'fw' ? '로컬 추론 중 · int8 / beam 5 …' : '클라우드 응답 수신 중 …'}</div>
-              {engine === 'fw' && <div style={{ color: 'var(--textFaint)' }}>※ 첫 실행 시 모델 다운로드로 수십 초~수 분 소요</div>}
+              <div style={{ color: 'var(--accent)' }}>▸ 로컬 추론 중 · int8 / beam 5 …</div>
+              <div style={{ color: 'var(--textFaint)' }}>※ 미보유 모델은 첫 실행 시 다운로드</div>
             </div>
           </div>
         )}
@@ -252,24 +278,24 @@ export default function App() {
     )
   }
 
-  // 비교 단계 엔진 컬럼
-  const EngineCompareCol = ({ engine, best }) => {
-    const meta = ENGINE_META[engine]
-    const res = results[engine]
+  // 비교 단계 컬럼
+  const CompareCol = ({ model }) => {
+    const res = results[model]
     const ok = res && !res.error
     const cer = ok && reference.trim() ? cerCalc(res.text, reference) : null
+    const best = model === bestModel
     return (
       <div className="corner-tl" style={{ background: 'var(--panel)', border: `1px solid ${best ? 'var(--accent)' : 'var(--border)'}` }}>
         <div style={{ padding: '18px 20px', borderBottom: '1px solid var(--border)' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 14 }}><span style={{ fontWeight: 800, fontSize: 16 }}>{meta.name}</span><span style={{ fontFamily: MONO, fontSize: 9, letterSpacing: '1px', padding: '3px 7px', border: `1px solid ${meta.tagColor}`, color: meta.tagColor }}>{meta.tag}</span></div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}><span style={{ fontWeight: 800, fontSize: 15 }}>faster-whisper</span><ModelBadge model={model} />{best && <span style={{ fontFamily: MONO, fontSize: 9, letterSpacing: '1px', padding: '3px 7px', border: '1px solid var(--accent)', color: 'var(--accent)', background: 'var(--accentSoft)' }}>BEST</span>}</div>
           <div style={{ display: 'flex', gap: 10 }}>
             <div style={{ flex: 1, padding: '10px 12px', background: 'var(--bg2)', border: '1px solid var(--border)' }}><div style={{ fontFamily: MONO, fontSize: 9, color: 'var(--textFaint)', letterSpacing: '1px' }}>소요시간</div><div style={{ fontFamily: MONO, fontSize: 18, fontWeight: 700, marginTop: 4 }}>{ok ? res.seconds : '—'}<span style={{ fontSize: 11, color: 'var(--textDim)' }}>{ok ? '초' : ''}</span></div></div>
-            <div style={{ flex: 1, padding: '10px 12px', background: 'var(--bg2)', border: '1px solid var(--accent2)' }}><div style={{ fontFamily: MONO, fontSize: 9, color: 'var(--textFaint)', letterSpacing: '1px' }}>CER</div>
-              <div style={{ fontFamily: MONO, fontSize: 18, fontWeight: 700, marginTop: 4, color: cer != null ? 'var(--accent2)' : 'var(--textFaint)' }}>{cer != null ? (cer * 100).toFixed(1) : '—'}{cer != null && <span style={{ fontSize: 11 }}>%</span>}</div>
+            <div style={{ flex: 1, padding: '10px 12px', background: 'var(--bg2)', border: `1px solid ${best ? 'var(--good)' : 'var(--accent2)'}` }}><div style={{ fontFamily: MONO, fontSize: 9, color: 'var(--textFaint)', letterSpacing: '1px' }}>CER</div>
+              <div style={{ fontFamily: MONO, fontSize: 18, fontWeight: 700, marginTop: 4, color: cer != null ? (best ? 'var(--good)' : 'var(--accent2)') : 'var(--textFaint)' }}>{cer != null ? (cer * 100).toFixed(1) : '—'}{cer != null && <span style={{ fontSize: 11 }}>%</span>}</div>
             </div>
           </div>
         </div>
-        <div style={{ padding: 20, maxHeight: 320, overflow: 'auto', fontSize: 13.5, lineHeight: 1.95 }}>
+        <div style={{ padding: 20, maxHeight: 300, overflow: 'auto', fontSize: 13, lineHeight: 1.9 }}>
           {ok ? (res.text || '(빈 결과)') : (
             <span style={{ color: 'var(--bad)', fontFamily: MONO, fontSize: 12 }}>변환 실패: {res ? res.error : '결과 없음'}</span>
           )}
@@ -394,10 +420,10 @@ export default function App() {
               <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 10 }}>사용 방법</div>
               <ol style={{ margin: 0, paddingLeft: 18, fontSize: 12.5, lineHeight: 1.9, color: 'var(--textDim)' }}>
                 <li>가운데 버튼으로 녹음하거나 파일을 선택</li>
-                <li>"변환 시작"으로 두 엔진에 동시 변환 요청</li>
+                <li>"변환 시작" 후 비교할 모델을 골라 동시 변환</li>
                 <li>비교 탭에서 결과·소요시간·CER 대조</li>
               </ol>
-              <div style={{ fontFamily: MONO, fontSize: 9.5, color: 'var(--textFaint)', marginTop: 12, lineHeight: 1.7 }}>※ gpt-4o-transcribe 는 OPENAI_API_KEY 필요<br />※ faster-whisper 첫 실행 시 모델 다운로드</div>
+              <div style={{ fontFamily: MONO, fontSize: 9.5, color: 'var(--textFaint)', marginTop: 12, lineHeight: 1.7 }}>※ faster-whisper 모델은 첫 실행 시 다운로드<br />※ large 계열은 CPU 에서 느릴 수 있음</div>
             </div>
           </div>
         </section>
@@ -407,11 +433,9 @@ export default function App() {
         {step === 1 && (
         <section>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 18, background: 'var(--panel)', border: '1px solid var(--border)', padding: '16px 20px', marginBottom: 20 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 16, minWidth: 0 }}>
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 13, fontWeight: 700 }}>{audioName || '(오디오 없음)'}</div>
-                <div style={{ fontFamily: MONO, fontSize: 10, color: 'var(--textFaint)', marginTop: 3 }}>녹음/업로드 음성 · 2개 엔진 동시 변환</div>
-              </div>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 13, fontWeight: 700 }}>{audioName || '(오디오 없음)'}</div>
+              <div style={{ fontFamily: MONO, fontSize: 10, color: 'var(--textFaint)', marginTop: 3 }}>녹음/업로드 음성 · faster-whisper 모델 비교</div>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <button onClick={() => goStep(0)} style={{ cursor: 'pointer', padding: '9px 14px', background: 'transparent', border: '1px solid var(--borderStrong)', color: 'var(--textDim)', fontFamily: MONO, fontSize: 10, letterSpacing: '1px', whiteSpace: 'nowrap' }}>← 다시 녹음</button>
@@ -419,18 +443,30 @@ export default function App() {
             </div>
           </div>
 
-          {!audioBlob ? (
+          {/* 모델 선택 */}
+          <div style={{ background: 'var(--panel)', border: '1px solid var(--border)', padding: '16px 20px', marginBottom: 20 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, flexWrap: 'wrap', gap: 10 }}>
+              <span style={{ fontFamily: MONO, fontSize: 11, letterSpacing: '2px', color: 'var(--textDim)' }}>MODELS · 비교할 모델 선택</span>
+              <button onClick={runTranscribe} disabled={!audioBlob || selectedModels.length === 0} style={{ cursor: (audioBlob && selectedModels.length) ? 'pointer' : 'not-allowed', opacity: (audioBlob && selectedModels.length) ? 1 : 0.45, padding: '9px 18px', background: 'var(--accent)', color: 'var(--accentText)', border: 'none', fontFamily: MONO, fontSize: 11, fontWeight: 700, letterSpacing: '1px', whiteSpace: 'nowrap' }}>▸ 변환 실행 ({selectedModels.length})</button>
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              {FW_MODELS.map((m) => {
+                const on = selectedModels.includes(m)
+                return (
+                  <button key={m} onClick={() => toggleModel(m)} style={{ cursor: 'pointer', fontFamily: MONO, fontSize: 11, letterSpacing: '0.5px', padding: '7px 13px', background: on ? 'var(--accent)' : 'transparent', color: on ? 'var(--accentText)' : 'var(--textDim)', border: `1px solid ${on ? 'var(--accent)' : 'var(--border)'}` }}>{on ? '✓ ' : ''}{m}</button>
+                )
+              })}
+            </div>
+          </div>
+
+          {ranModels.length === 0 ? (
             <div style={{ background: 'var(--panel)', border: '1px solid var(--border)', padding: '40px 20px', textAlign: 'center', fontFamily: MONO, fontSize: 12, color: 'var(--textFaint)', lineHeight: 1.8 }}>
-              변환할 오디오가 없습니다.<br />← 다시 녹음 단계로 돌아가 녹음하거나 파일을 선택하세요.
+              {audioBlob ? '위에서 모델을 선택하고 "변환 실행"을 누르세요.' : '변환할 오디오가 없습니다. ← 다시 녹음 단계로 돌아가세요.'}
             </div>
           ) : (
-            <>
-              <div style={{ fontFamily: MONO, fontSize: 11, letterSpacing: '2px', color: 'var(--textDim)', marginBottom: 14 }}>STT ENGINES · 동시 변환</div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 20 }}>
-                <EngineConvertCard engine="fw" />
-                <EngineConvertCard engine="openai" />
-              </div>
-            </>
+            <div style={{ display: 'grid', gridTemplateColumns: gridCols, gap: 20 }}>
+              {ranModels.map((m) => <ConvertCard key={m} model={m} />)}
+            </div>
           )}
         </section>
         )}
@@ -440,10 +476,10 @@ export default function App() {
         <section>
           <div style={{ background: 'var(--panel)', border: '1px solid var(--border)', marginBottom: 20 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '14px 18px', borderBottom: '1px solid var(--border)' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}><span style={{ fontWeight: 700, fontSize: 13 }}>정답 텍스트</span><span style={{ fontFamily: MONO, fontSize: 9, letterSpacing: '1.5px', color: 'var(--textFaint)' }}>GROUND TRUTH · 입력 시 CER 자동 계산</span></div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}><span style={{ fontWeight: 700, fontSize: 13 }}>정답 텍스트</span><span style={{ fontFamily: MONO, fontSize: 9, letterSpacing: '1.5px', color: 'var(--textFaint)' }}>GROUND TRUTH · 입력 시 CER·BEST 자동 계산</span></div>
             </div>
             <div style={{ padding: '16px 18px' }}>
-              <textarea value={reference} onChange={(e) => setReference(e.target.value)} placeholder="정답 텍스트를 붙여넣으면 각 엔진의 CER(문자 오류율)을 계산합니다. 비워두면 텍스트 대조만 제공합니다." rows={3} style={{ width: '100%', resize: 'vertical', fontSize: 13, lineHeight: 1.7, color: 'var(--text)', padding: 12, background: 'var(--bg2)', border: '1px solid var(--border)', borderLeft: '2px solid var(--accent)', fontFamily: "'Pretendard', system-ui, sans-serif", boxSizing: 'border-box' }} />
+              <textarea value={reference} onChange={(e) => setReference(e.target.value)} placeholder="정답 텍스트를 붙여넣으면 각 모델의 CER(문자 오류율)을 계산하고 최저 모델에 BEST 를 표시합니다. 비워두면 텍스트 대조만 제공합니다." rows={3} style={{ width: '100%', resize: 'vertical', fontSize: 13, lineHeight: 1.7, color: 'var(--text)', padding: 12, background: 'var(--bg2)', border: '1px solid var(--border)', borderLeft: '2px solid var(--accent)', fontFamily: "'Pretendard', system-ui, sans-serif", boxSizing: 'border-box' }} />
               <div style={{ fontFamily: MONO, fontSize: 10, color: reference.trim() ? 'var(--good)' : 'var(--textFaint)', marginTop: 8 }}>{reference.trim() ? `✓ CER 계산 활성화 · ${normalize(reference).length}자 기준` : '정답 텍스트 없음 · CER 미산출'}</div>
             </div>
           </div>
@@ -451,9 +487,8 @@ export default function App() {
           {!hasResults ? (
             <div style={{ background: 'var(--panel)', border: '1px solid var(--border)', padding: '40px 20px', textAlign: 'center', fontFamily: MONO, fontSize: 12, color: 'var(--textFaint)' }}>변환된 결과가 없습니다. 녹음 → 변환 단계를 먼저 진행하세요.</div>
           ) : (
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 20 }}>
-              <EngineCompareCol engine="fw" />
-              <EngineCompareCol engine="openai" best />
+            <div style={{ display: 'grid', gridTemplateColumns: gridCols, gap: 20 }}>
+              {ranModels.map((m) => <CompareCol key={m} model={m} />)}
             </div>
           )}
 
@@ -479,11 +514,11 @@ export default function App() {
           <div style={{ display: 'grid', gridTemplateColumns: sumCols, gap: 20, alignItems: 'start' }}>
             {showOrig && (
             <div style={{ background: 'var(--panel)', border: '1px solid var(--border)' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '15px 20px', borderBottom: '1px solid var(--border)' }}><span style={{ fontWeight: 700, fontSize: 13 }}>원문 TRANSCRIPT</span><span style={{ fontFamily: MONO, fontSize: 9, letterSpacing: '1px', color: 'var(--textFaint)' }}>{results.openai && !results.openai.error ? 'gpt-4o' : (results.fw && !results.fw.error ? 'faster-whisper' : 'mock')}</span></div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '15px 20px', borderBottom: '1px solid var(--border)' }}><span style={{ fontWeight: 700, fontSize: 13 }}>원문 TRANSCRIPT</span><span style={{ fontFamily: MONO, fontSize: 9, letterSpacing: '1px', color: 'var(--textFaint)' }}>{(bestModel || ranModels.find((m) => results[m] && !results[m].error)) || 'mock'}</span></div>
               <div style={{ padding: 22, maxHeight: 460, overflow: 'auto', fontSize: 13.5, lineHeight: 2 }}>
                 {(() => {
-                  const best = (results.openai && !results.openai.error && results.openai) || (results.fw && !results.fw.error && results.fw)
-                  return best ? best.text : '변환된 원문이 없습니다. (예시 화면)'
+                  const pick = bestModel || ranModels.find((m) => results[m] && !results[m].error)
+                  return pick ? results[pick].text : '변환된 원문이 없습니다. (예시 화면)'
                 })()}
               </div>
             </div>

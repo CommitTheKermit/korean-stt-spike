@@ -33,18 +33,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-_fw_model = None
+# 모델 크기별로 로드한 인스턴스를 캐싱(여러 모델을 동시에 비교하므로 dict).
+_fw_models = {}
 
 
-def get_fw_model():
-    """faster-whisper 모델을 프로세스 단위로 한 번만 로드(첫 호출 시 다운로드)."""
-    global _fw_model
-    if _fw_model is None:
+def get_fw_model(size: str):
+    """faster-whisper 모델을 크기별로 1회만 로드(첫 호출 시 다운로드)."""
+    if size not in _fw_models:
         from faster_whisper import WhisperModel
 
-        size = os.getenv("STT_FW_MODEL", "small")
-        _fw_model = WhisperModel(size, device="cpu", compute_type="int8")
-    return _fw_model
+        _fw_models[size] = WhisperModel(size, device="cpu", compute_type="int8")
+    return _fw_models[size]
 
 
 @app.get("/api/health")
@@ -56,8 +55,13 @@ def health():
 async def transcribe_ep(
     engine: str = Form(...),
     file: UploadFile = File(...),
+    model: str = Form(""),
 ):
-    """단일 엔진 변환. 프론트가 fw/openai 를 각각 병렬 호출한다."""
+    """단일 (엔진, 모델) 변환. 프론트가 모델별로 병렬 호출한다.
+
+    engine=fw 면 model 에 faster-whisper 모델 크기(base/large-v3/large-v3-turbo 등)를
+    지정한다. 비우면 STT_FW_MODEL 환경변수(기본 small)를 쓴다.
+    """
     if engine not in ("fw", "openai"):
         raise HTTPException(status_code=400, detail=f"알 수 없는 엔진: {engine}")
 
@@ -70,16 +74,19 @@ async def transcribe_ep(
     try:
         t0 = time.time()
         if engine == "fw":
-            model = get_fw_model()
-            segments, _info = model.transcribe(path, language="ko", beam_size=5)
+            size = model or os.getenv("STT_FW_MODEL", "small")
+            fw = get_fw_model(size)
+            segments, _info = fw.transcribe(path, language="ko", beam_size=5)
             text = "".join(seg.text for seg in segments).strip()
-            label = "faster-whisper"
+            label = f"faster-whisper · {size}"
         else:
+            size = ""
             text = tx.run_openai(path)
             label = "gpt-4o-transcribe"
         dt = time.time() - t0
         return {
             "engine": engine,
+            "model": size,
             "label": label,
             "text": text,
             "seconds": round(dt, 1),
