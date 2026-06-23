@@ -6,7 +6,7 @@ transcribe.py 의 로직(run_openai/cer)을 재사용하고, faster-whisper 모�
 실행:
     uv run server.py                 # 127.0.0.1:8000
 환경변수:
-    STT_FW_MODEL   faster-whisper 모델 크기 (기본 small. large-v3 등으로 변경 가능)
+    STT_FW_MODEL   faster-whisper 모델 크기 (기본 large-v3. base/tiny 등으로 변경 가능)
     OPENAI_API_KEY gpt-4o-transcribe 사용 시 필요 (.env)
 """
 
@@ -60,7 +60,7 @@ async def transcribe_ep(
     """단일 (엔진, 모델) 변환. 프론트가 모델별로 병렬 호출한다.
 
     engine=fw 면 model 에 faster-whisper 모델 크기(base/large-v3/large-v3-turbo 등)를
-    지정한다. 비우면 STT_FW_MODEL 환경변수(기본 small)를 쓴다.
+    지정한다. 비우면 STT_FW_MODEL 환경변수(기본 large-v3)를 쓴다.
     """
     if engine not in ("fw", "openai"):
         raise HTTPException(status_code=400, detail=f"알 수 없는 엔진: {engine}")
@@ -74,7 +74,7 @@ async def transcribe_ep(
     try:
         t0 = time.time()
         if engine == "fw":
-            size = model or os.getenv("STT_FW_MODEL", "small")
+            size = model or os.getenv("STT_FW_MODEL", "large-v3")
             fw = get_fw_model(size)
             segments, _info = fw.transcribe(path, language="ko", beam_size=5)
             text = "".join(seg.text for seg in segments).strip()
