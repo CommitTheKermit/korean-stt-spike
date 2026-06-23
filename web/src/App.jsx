@@ -54,16 +54,15 @@ export default function App() {
   const mrRef = useRef(null)
   const chunksRef = useRef([])
   const streamRef = useRef(null)
+  const recordingRef = useRef(false)
+  const pausedRef = useRef(false)
+
+  useEffect(() => { recordingRef.current = recording }, [recording])
+  useEffect(() => { pausedRef.current = paused }, [paused])
 
   useEffect(() => {
     const timer = setInterval(() => {
-      setRecording((rec) => {
-        setPaused((p) => {
-          if (rec && !p) setElapsed((e) => e + 1)
-          return p
-        })
-        return rec
-      })
+      if (recordingRef.current && !pausedRef.current) setElapsed((e) => e + 1)
     }, 1000)
     return () => clearInterval(timer)
   }, [])
