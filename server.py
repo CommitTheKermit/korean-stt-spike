@@ -33,6 +33,37 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# === DEV ONLY: idle 자동종료 (로컬 개발 편의용 - 배포 시 이 블록 전체 삭제) ===
+# 안 쓰는데도 백엔드가 살아 모델(large-v3 등)을 메모리에 물고 있는 부담을 줄이려고,
+# STT_IDLE_SHUTDOWN_SEC 초 동안 /api/transcribe 요청이 없으면 프로세스를 스스로 종료한다.
+# 환경변수 미설정/0 이면 비활성 → 배포 환경에서 이 변수를 주지 않으면 코드가 남아 있어도 동작하지 않는다.
+_idle_seconds = int(os.getenv("STT_IDLE_SHUTDOWN_SEC", "0"))
+if _idle_seconds > 0:
+    import signal
+    import threading
+
+    _last_activity = time.monotonic()
+
+    @app.middleware("http")
+    async def _track_activity(request, call_next):
+        # 실제 사용(받아쓰기 요청)만 활동으로 친다. health 폴링은 무시.
+        global _last_activity
+        if request.url.path == "/api/transcribe":
+            _last_activity = time.monotonic()
+        return await call_next(request)
+
+    def _idle_watchdog():
+        while True:
+            time.sleep(15)
+            if time.monotonic() - _last_activity >= _idle_seconds:
+                print(f"[idle-shutdown] {_idle_seconds}s 무요청 - 백엔드 자동종료", flush=True)
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
+
+    threading.Thread(target=_idle_watchdog, daemon=True).start()
+# === DEV ONLY END ===
+
+
 # 모델 크기별로 로드한 인스턴스를 캐싱(여러 모델을 동시에 비교하므로 dict).
 _fw_models = {}
 
