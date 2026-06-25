@@ -46,9 +46,9 @@ if _idle_seconds > 0:
 
     @app.middleware("http")
     async def _track_activity(request, call_next):
-        # 실제 사용(받아쓰기 요청)만 활동으로 친다. health 폴링은 무시.
+        # 실제 사용(받아쓰기/화자구분 요청)만 활동으로 친다. health 폴링은 무시.
         global _last_activity
-        if request.url.path == "/api/transcribe":
+        if request.url.path in ("/api/transcribe", "/api/diarize"):
             _last_activity = time.monotonic()
         return await call_next(request)
 
@@ -71,15 +71,38 @@ _fw_models = {}
 def get_fw_model(size: str):
     """faster-whisper 모델을 크기별로 1회만 로드(첫 호출 시 다운로드)."""
     if size not in _fw_models:
-        from faster_whisper import WhisperModel
-
-        _fw_models[size] = WhisperModel(size, device="cpu", compute_type="int8")
+        _fw_models[size] = tx.load_fw_model(size)
     return _fw_models[size]
+
+
+# 화자 구분 파이프라인은 무거우므로(수백 MB) 프로세스 단위로 1회만 로드해 캐싱.
+_diar_pipeline = None
+
+
+def get_diar_pipeline():
+    """pyannote 화자 구분 파이프라인을 1회 로드(첫 호출 시 모델 다운로드)."""
+    global _diar_pipeline
+    if _diar_pipeline is None:
+        _diar_pipeline = tx.load_diarization_pipeline()
+    return _diar_pipeline
+
+
+async def _save_upload(file: UploadFile) -> str:
+    """업로드 파일을 임시파일로 저장하고 경로를 반환(호출부가 os.unlink 책임)."""
+    suffix = Path(file.filename or "audio.webm").suffix or ".webm"
+    data = await file.read()
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        tmp.write(data)
+        return tmp.name
 
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "openai_key": bool(os.getenv("OPENAI_API_KEY"))}
+    return {
+        "ok": True,
+        "openai_key": bool(os.getenv("OPENAI_API_KEY")),
+        "hf_token": bool(os.getenv("HF_TOKEN")),
+    }
 
 
 @app.post("/api/transcribe")
@@ -96,19 +119,15 @@ async def transcribe_ep(
     if engine not in ("fw", "openai"):
         raise HTTPException(status_code=400, detail=f"알 수 없는 엔진: {engine}")
 
-    suffix = Path(file.filename or "audio.webm").suffix or ".webm"
-    data = await file.read()
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        tmp.write(data)
-        path = tmp.name
+    path = await _save_upload(file)
 
     try:
         t0 = time.time()
         if engine == "fw":
             size = model or os.getenv("STT_FW_MODEL", "large-v3")
             fw = get_fw_model(size)
-            segments, _info = fw.transcribe(path, language="ko", beam_size=5)
-            text = "".join(seg.text for seg in segments).strip()
+            segs = tx.transcribe_segments(fw, path)
+            text = "".join(t for _s, _e, t in segs).strip()
             label = f"faster-whisper · {size}"
         else:
             size = ""
@@ -122,6 +141,41 @@ async def transcribe_ep(
             "text": text,
             "seconds": round(dt, 1),
             "chars": len(text),
+        }
+    except Exception as e:  # noqa: BLE001 - 클라이언트에 사유 전달
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        os.unlink(path)
+
+
+@app.post("/api/diarize")
+async def diarize_ep(
+    file: UploadFile = File(...),
+    model: str = Form(""),
+    num_speakers: int = Form(0),
+):
+    """STT(faster-whisper) + 화자 구분(pyannote)을 로컬에서 수행해 화자별 발화 블록을 반환.
+
+    둘 다 로컬 추론이라 API 과금이 없다. HF_TOKEN(.env) + community-1 모델 약관 동의(1회) 필요.
+    num_speakers 를 알면(0 이면 자동 추정) 화자 수 정확도가 올라간다.
+    """
+    path = await _save_upload(file)
+    try:
+        t0 = time.time()
+        size = model or os.getenv("STT_FW_MODEL", "large-v3")
+        fw = get_fw_model(size)
+        segments = tx.transcribe_segments(fw, path)
+        pipeline = get_diar_pipeline()
+        turns = tx.diarize_turns(pipeline, path, num_speakers=(num_speakers or None))
+        blocks = tx.merge_speaker_blocks(tx.assign_speakers(segments, turns))
+        speakers = sorted({b["speaker"] for b in blocks})
+        return {
+            "engine": "fw+pyannote",
+            "model": size,
+            "blocks": blocks,            # [{speaker, start, end, text}]
+            "speakers": speakers,
+            "speaker_count": len(speakers),
+            "seconds": round(time.time() - t0, 1),
         }
     except Exception as e:  # noqa: BLE001 - 클라이언트에 사유 전달
         raise HTTPException(status_code=500, detail=str(e))

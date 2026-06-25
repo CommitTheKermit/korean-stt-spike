@@ -42,13 +42,114 @@ def cer(hyp: str, ref: str) -> float:
     return prev[-1] / len(r)
 
 
-def run_faster_whisper(audio: str, model_size: str) -> str:
+def load_fw_model(model_size: str):
+    """faster-whisper 모델 로드. Mac은 CUDA 없음 → CPU int8(정확도 영향 적고 메모리 절약)."""
     from faster_whisper import WhisperModel
 
-    # Mac은 CUDA 없음 → CPU int8. (정확도 영향 적고 메모리 절약)
-    model = WhisperModel(model_size, device="cpu", compute_type="int8")
-    segments, info = model.transcribe(audio, language="ko", beam_size=5)
-    return "".join(seg.text for seg in segments).strip()
+    return WhisperModel(model_size, device="cpu", compute_type="int8")
+
+
+def transcribe_segments(model, audio: str):
+    """faster-whisper 모델로 (start, end, text) 세그먼트 리스트를 만든다(타임스탬프 보존)."""
+    segments, _info = model.transcribe(audio, language="ko", beam_size=5)
+    return [(seg.start, seg.end, seg.text) for seg in segments]
+
+
+def run_faster_whisper(audio: str, model_size: str) -> str:
+    model = load_fw_model(model_size)
+    return "".join(t for _s, _e, t in transcribe_segments(model, audio)).strip()
+
+
+# === 화자 구분(speaker diarization) ===
+# faster-whisper(무엇을 말했나)와 pyannote(언제 누가 말했나)를 각각 로컬에서 돌린 뒤
+# 시간 겹침으로 합친다. 두 엔진 모두 로컬 추론이라 API 과금이 없다(HF 토큰도 무료).
+
+
+# pyannote.audio 4.x 권장 오픈소스 파이프라인(무료/로컬). 3.1(legacy)보다 화자 카운팅·배정 개선.
+DIARIZATION_MODEL = "pyannote/speaker-diarization-community-1"
+
+
+def load_diarization_pipeline(hf_token: str | None = None):
+    """pyannote 화자 구분 파이프라인 로드. 무겁다 - 호출부에서 캐싱 권장.
+
+    community-1 모델 사용. HF_TOKEN 과 모델 약관 동의(1회)가 필요하다.
+    """
+    from pyannote.audio import Pipeline
+
+    token = hf_token or os.getenv("HF_TOKEN")
+    if not token:
+        raise RuntimeError(
+            "HF_TOKEN 이 없습니다. .env 또는 환경변수로 설정하세요(.env.example 참고)."
+        )
+    pipeline = Pipeline.from_pretrained(DIARIZATION_MODEL, token=token)
+    if pipeline is None:
+        # from_pretrained 가 None 을 반환하는 대표 원인: 모델 약관 미동의 또는 토큰 권한 부족.
+        raise RuntimeError(
+            "pyannote 파이프라인 로드 실패. HF 토큰 권한과 모델 약관 동의를 확인하세요: "
+            f"https://hf.co/{DIARIZATION_MODEL}"
+        )
+    return pipeline
+
+
+def diarize_turns(pipeline, audio: str, num_speakers=None, min_speakers=None, max_speakers=None):
+    """[(start, end, speaker)] 화자 발화 구간 리스트. 화자 수를 알면 힌트로 정확도를 높인다."""
+    kwargs = {}
+    if num_speakers:
+        kwargs["num_speakers"] = num_speakers
+    else:
+        if min_speakers:
+            kwargs["min_speakers"] = min_speakers
+        if max_speakers:
+            kwargs["max_speakers"] = max_speakers
+    annotation = pipeline(audio, **kwargs)
+    return [
+        (turn.start, turn.end, spk)
+        for turn, _track, spk in annotation.itertracks(yield_label=True)
+    ]
+
+
+def _overlap(a0: float, a1: float, b0: float, b1: float) -> float:
+    return max(0.0, min(a1, b1) - max(a0, b0))
+
+
+def assign_speakers(segments, turns, default: str = "UNKNOWN"):
+    """각 STT 세그먼트에 시간 겹침이 가장 큰 화자를 배정.
+
+    segments: [(start, end, text)], turns: [(start, end, speaker)] → [(start, end, text, speaker)]
+    """
+    labeled = []
+    for s, e, text in segments:
+        best, best_ov = default, 0.0
+        for ts, te, spk in turns:
+            ov = _overlap(s, e, ts, te)
+            if ov > best_ov:
+                best, best_ov = spk, ov
+        labeled.append((s, e, text, best))
+    return labeled
+
+
+def merge_speaker_blocks(labeled):
+    """연속 동일 화자 세그먼트를 한 발화 블록으로 병합 → [{speaker, start, end, text}]."""
+    blocks = []
+    for s, e, text, spk in labeled:
+        text = text.strip()
+        if not text:
+            continue
+        if blocks and blocks[-1]["speaker"] == spk:
+            blocks[-1]["end"] = e
+            blocks[-1]["text"] += " " + text
+        else:
+            blocks.append({"speaker": spk, "start": s, "end": e, "text": text})
+    return blocks
+
+
+def diarize(audio: str, model_size: str, num_speakers=None, hf_token: str | None = None):
+    """STT + 화자 구분 통합: 화자별 발화 블록 리스트를 반환. (CLI/서버 공용)"""
+    model = load_fw_model(model_size)
+    segments = transcribe_segments(model, audio)
+    pipeline = load_diarization_pipeline(hf_token)
+    turns = diarize_turns(pipeline, audio, num_speakers=num_speakers)
+    return merge_speaker_blocks(assign_speakers(segments, turns))
 
 
 def run_openai(audio: str, model: str = "gpt-4o-transcribe") -> str:
@@ -68,18 +169,36 @@ ENGINES = {
 }
 
 
+def run_diarize_cli(audio: str, model_size: str, num_speakers) -> int:
+    """화자 구분 결과를 콘솔에 화자별 발화로 출력."""
+    print(f"▶ STT(faster-whisper {model_size}) + 화자 구분(pyannote) 실행 중...", flush=True)
+    t0 = time.time()
+    blocks = diarize(audio, model_size, num_speakers=num_speakers)
+    speakers = sorted({b["speaker"] for b in blocks})
+    print(f"\n{'=' * 60}")
+    print(f"화자 {len(speakers)}명 · {time.time() - t0:.1f}s: {', '.join(speakers)}\n")
+    for b in blocks:
+        print(f"[{b['start']:6.1f}-{b['end']:6.1f}] {b['speaker']}: {b['text']}")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("audio", help="음성 파일 경로 (wav/mp3/m4a 등)")
     ap.add_argument("--engines", default="fw,openai", help="쉼표구분: fw,openai")
     ap.add_argument("--reference", help="정답 텍스트 파일(있으면 CER 계산)")
     ap.add_argument("--model", default="large-v3", help="faster-whisper 모델 크기")
+    ap.add_argument("--diarize", action="store_true", help="화자 구분(pyannote, 로컬) 수행")
+    ap.add_argument("--num-speakers", type=int, default=0, help="화자 수(알면 지정, 0이면 자동)")
     args = ap.parse_args()
 
     audio = args.audio
     if not Path(audio).exists():
         print(f"[에러] 파일 없음: {audio}", file=sys.stderr)
         return 1
+
+    if args.diarize:
+        return run_diarize_cli(audio, args.model, args.num_speakers or None)
 
     reference = None
     if args.reference and Path(args.reference).exists():

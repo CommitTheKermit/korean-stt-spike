@@ -37,6 +37,29 @@ uv run transcribe.py 내음성.m4a --engines fw,openai --reference 정답.txt
 `--reference` 로 정답 텍스트를 주면 CER(문자오류율)을 계산한다. 정답이 없으면 생략 가능하며,
 그 경우 사람이 직접 결과 텍스트를 눈으로 비교한다. 결과는 `out/` 에 엔진별로 저장된다.
 
+## 화자 구분 (누가 언제 말했는지)
+
+여러 사람이 말한 음성을 화자별 발화로 나눈다. STT(faster-whisper, "무엇을 말했나")와
+화자 구분(pyannote, "언제 누가 말했나")을 **둘 다 로컬에서** 돌린 뒤 시간 겹침으로 합친다.
+두 엔진 모두 로컬 추론이라 **API 과금이 없다.**
+
+```bash
+# 화자 수를 알면 지정(정확도↑), 모르면 생략 시 자동 추정
+uv run transcribe.py 회의.m4a --diarize --num-speakers 2
+```
+
+출력은 `[시작-끝] SPEAKER_00: ...` 형태의 화자별 발화다. 웹 백엔드에는 `POST /api/diarize`
+엔드포인트로 동일 기능이 있다(`multipart`: `file`, 선택 `model`/`num_speakers`).
+
+설정(1회, 모두 무료):
+
+1. `.env` 에 `HF_TOKEN` 추가 (HuggingFace [read 토큰](https://huggingface.co/settings/tokens))
+2. [`pyannote/speaker-diarization-community-1`](https://hf.co/pyannote/speaker-diarization-community-1)
+   모델 페이지에서 "Agree" 약관 동의
+
+> 모델은 pyannote.audio 4.x 권장 오픈소스 파이프라인 `community-1` 을 쓴다(무료/로컬).
+> 유료 클라우드(`precision-2`)는 쓰지 않는다. Mac 은 CUDA 가 없어 CPU 로 동작하므로 느리다.
+
 ## OpenAI 키 설정 (gpt-4o-transcribe)
 
 ```bash
