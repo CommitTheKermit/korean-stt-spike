@@ -101,7 +101,10 @@ def diarize_turns(pipeline, audio: str, num_speakers=None, min_speakers=None, ma
             kwargs["min_speakers"] = min_speakers
         if max_speakers:
             kwargs["max_speakers"] = max_speakers
-    annotation = pipeline(audio, **kwargs)
+    output = pipeline(audio, **kwargs)
+    # pyannote 4.x 는 DiarizeOutput 을 반환한다. exclusive_speaker_diarization 은 겹치는 발화를
+    # 제거해 전사 매칭에 맞춘 Annotation. 3.x 는 Annotation 을 직접 반환하므로 getattr 로 호환.
+    annotation = getattr(output, "exclusive_speaker_diarization", output)
     return [
         (turn.start, turn.end, spk)
         for turn, _track, spk in annotation.itertracks(yield_label=True)
