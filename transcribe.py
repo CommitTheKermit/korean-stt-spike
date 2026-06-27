@@ -152,12 +152,29 @@ def merge_speaker_blocks(labeled):
     return blocks
 
 
-def diarize(audio: str, model_size: str, num_speakers=None, hf_token: str | None = None):
-    """STT + 화자 구분 통합: 화자별 발화 블록 리스트를 반환. (CLI/서버 공용)"""
+def diarize(
+    audio: str,
+    model_size: str,
+    num_speakers=None,
+    min_speakers=None,
+    max_speakers=None,
+    hf_token: str | None = None,
+):
+    """STT + 화자 구분 통합: 화자별 발화 블록 리스트를 반환. (CLI/서버 공용)
+
+    화자 수를 알면 num_speakers, 범위로만 알면 min/max_speakers 로 힌트를 준다.
+    아무것도 안 주면 자동 추정(이 경우 화자를 과소추정할 수 있음).
+    """
     model = load_fw_model(model_size)
     segments = transcribe_segments(model, audio)
     pipeline = load_diarization_pipeline(hf_token)
-    turns = diarize_turns(pipeline, audio, num_speakers=num_speakers)
+    turns = diarize_turns(
+        pipeline,
+        audio,
+        num_speakers=num_speakers,
+        min_speakers=min_speakers,
+        max_speakers=max_speakers,
+    )
     return merge_speaker_blocks(assign_speakers(segments, turns))
 
 
@@ -178,11 +195,17 @@ ENGINES = {
 }
 
 
-def run_diarize_cli(audio: str, model_size: str, num_speakers) -> int:
+def run_diarize_cli(audio: str, model_size: str, num_speakers, min_speakers=None, max_speakers=None) -> int:
     """화자 구분 결과를 콘솔에 화자별 발화로 출력."""
     print(f"▶ STT(faster-whisper {model_size}) + 화자 구분(pyannote) 실행 중...", flush=True)
     t0 = time.time()
-    blocks = diarize(audio, model_size, num_speakers=num_speakers)
+    blocks = diarize(
+        audio,
+        model_size,
+        num_speakers=num_speakers,
+        min_speakers=min_speakers,
+        max_speakers=max_speakers,
+    )
     speakers = sorted({b["speaker"] for b in blocks})
     print(f"\n{'=' * 60}")
     print(f"화자 {len(speakers)}명 · {time.time() - t0:.1f}s: {', '.join(speakers)}\n")
@@ -198,7 +221,9 @@ def main() -> int:
     ap.add_argument("--reference", help="정답 텍스트 파일(있으면 CER 계산)")
     ap.add_argument("--model", default="large-v3", help="faster-whisper 모델 크기")
     ap.add_argument("--diarize", action="store_true", help="화자 구분(pyannote, 로컬) 수행")
-    ap.add_argument("--num-speakers", type=int, default=0, help="화자 수(알면 지정, 0이면 자동)")
+    ap.add_argument("--num-speakers", type=int, default=0, help="화자 수(정확히 알면 지정, 0이면 자동)")
+    ap.add_argument("--min-speakers", type=int, default=0, help="최소 화자 수(범위 힌트, 0이면 미지정)")
+    ap.add_argument("--max-speakers", type=int, default=0, help="최대 화자 수(범위 힌트, 0이면 미지정)")
     args = ap.parse_args()
 
     audio = args.audio
@@ -207,7 +232,13 @@ def main() -> int:
         return 1
 
     if args.diarize:
-        return run_diarize_cli(audio, args.model, args.num_speakers or None)
+        return run_diarize_cli(
+            audio,
+            args.model,
+            args.num_speakers or None,
+            args.min_speakers or None,
+            args.max_speakers or None,
+        )
 
     reference = None
     if args.reference and Path(args.reference).exists():

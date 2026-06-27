@@ -44,12 +44,17 @@ uv run transcribe.py 내음성.m4a --engines fw,openai --reference 정답.txt
 두 엔진 모두 로컬 추론이라 **API 과금이 없다.**
 
 ```bash
-# 화자 수를 알면 지정(정확도↑), 모르면 생략 시 자동 추정
+# 화자 수를 정확히 알면 --num-speakers
 uv run transcribe.py 회의.m4a --diarize --num-speakers 2
+# 범위로만 알면 --min/max-speakers (예: 4~6명)
+uv run transcribe.py 회의.m4a --diarize --min-speakers 4 --max-speakers 6
 ```
 
+> **자동 추정(아무 옵션 없이)은 화자를 과소추정하는 경향이 있다.** 짧게 끼어드는
+> 단역을 메인 화자로 흡수하기 때문이다. 화자 수를 알면 위 옵션으로 지정하는 게 정확하다.
+
 출력은 `[시작-끝] SPEAKER_00: ...` 형태의 화자별 발화다. 웹 백엔드에는 `POST /api/diarize`
-엔드포인트로 동일 기능이 있다(`multipart`: `file`, 선택 `model`/`num_speakers`).
+엔드포인트로 동일 기능이 있다(`multipart`: `file`, 선택 `model`/`num_speakers`/`min_speakers`/`max_speakers`).
 
 설정(1회, 모두 무료):
 

@@ -153,11 +153,14 @@ async def diarize_ep(
     file: UploadFile = File(...),
     model: str = Form(""),
     num_speakers: int = Form(0),
+    min_speakers: int = Form(0),
+    max_speakers: int = Form(0),
 ):
     """STT(faster-whisper) + 화자 구분(pyannote)을 로컬에서 수행해 화자별 발화 블록을 반환.
 
     둘 다 로컬 추론이라 API 과금이 없다. HF_TOKEN(.env) + community-1 모델 약관 동의(1회) 필요.
-    num_speakers 를 알면(0 이면 자동 추정) 화자 수 정확도가 올라간다.
+    화자 수를 정확히 알면 num_speakers, 범위로만 알면 min/max_speakers 로 힌트를 준다(0 이면 미지정).
+    아무것도 안 주면 자동 추정(화자를 과소추정할 수 있음).
     """
     path = await _save_upload(file)
     try:
@@ -166,7 +169,13 @@ async def diarize_ep(
         fw = get_fw_model(size)
         segments = tx.transcribe_segments(fw, path)
         pipeline = get_diar_pipeline()
-        turns = tx.diarize_turns(pipeline, path, num_speakers=(num_speakers or None))
+        turns = tx.diarize_turns(
+            pipeline,
+            path,
+            num_speakers=(num_speakers or None),
+            min_speakers=(min_speakers or None),
+            max_speakers=(max_speakers or None),
+        )
         blocks = tx.merge_speaker_blocks(tx.assign_speakers(segments, turns))
         speakers = sorted({b["speaker"] for b in blocks})
         return {
