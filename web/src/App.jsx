@@ -117,6 +117,18 @@ export default function App() {
     setAudioUrl((prev) => { if (prev) URL.revokeObjectURL(prev); return URL.createObjectURL(f) })
   }
 
+  // 녹음/업로드한 오디오를 내 컴퓨터에 파일로 저장(다운로드)
+  const saveAudio = () => {
+    if (!audioBlob) return
+    const url = audioUrl || URL.createObjectURL(audioBlob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = audioName || 'recording.webm'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+  }
+
   const toggleModel = (m) => {
     setSelectedModels((cur) => cur.includes(m) ? cur.filter((x) => x !== m) : [...cur, m])
   }
@@ -391,6 +403,7 @@ export default function App() {
                 <span style={{ width: 12, height: 12, background: 'currentColor' }} />정지
               </button>
               <div style={{ flex: 1 }} />
+              <button onClick={saveAudio} disabled={!audioBlob} style={{ cursor: audioBlob ? 'pointer' : 'not-allowed', opacity: audioBlob ? 1 : 0.45, display: 'flex', alignItems: 'center', gap: 8, padding: '14px 20px', background: 'transparent', border: '1px solid var(--borderStrong)', color: 'var(--text)', fontFamily: MONO, fontSize: 11, letterSpacing: '1.5px', whiteSpace: 'nowrap' }}>↧ 저장</button>
               <button onClick={goConvert} disabled={!audioBlob} style={{ cursor: audioBlob ? 'pointer' : 'not-allowed', opacity: audioBlob ? 1 : 0.45, padding: '15px 26px', background: 'var(--accent)', color: 'var(--accentText)', border: 'none', fontFamily: MONO, fontSize: 12, fontWeight: 700, letterSpacing: '1.5px', clipPath: 'polygon(0 0,100% 0,100% 100%,10px 100%,0 calc(100% - 10px))', whiteSpace: 'nowrap' }}>변환 시작 →</button>
             </div>
 
