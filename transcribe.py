@@ -118,16 +118,22 @@ def _overlap(a0: float, a1: float, b0: float, b1: float) -> float:
 def assign_speakers(segments, turns, default: str = "UNKNOWN"):
     """각 STT 세그먼트에 시간 겹침이 가장 큰 화자를 배정.
 
+    겹치는 화자가 없으면(exclusive diarization 의 빈 구간 등) 시간상 가장 가까운
+    화자로 흡수해 UNKNOWN 을 최소화한다. turns 가 비었을 때만 default 를 쓴다.
     segments: [(start, end, text)], turns: [(start, end, speaker)] → [(start, end, text, speaker)]
     """
     labeled = []
     for s, e, text in segments:
-        best, best_ov = default, 0.0
+        best, best_ov = None, 0.0
         for ts, te, spk in turns:
             ov = _overlap(s, e, ts, te)
             if ov > best_ov:
                 best, best_ov = spk, ov
-        labeled.append((s, e, text, best))
+        if best is None and turns:
+            # 겹침이 전혀 없으면 세그먼트 중점에서 가장 가까운 화자 구간으로 배정
+            mid = (s + e) / 2.0
+            best = min(turns, key=lambda t: max(0.0, t[0] - mid, mid - t[1]))[2]
+        labeled.append((s, e, text, best or default))
     return labeled
 
 
