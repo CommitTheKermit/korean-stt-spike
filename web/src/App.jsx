@@ -11,6 +11,19 @@ const THEMES = {
 // 한국어(다국어) 지원 faster-whisper 모델. (.en/distil 영어전용 제외)
 const FW_MODELS = ['tiny', 'base', 'small', 'medium', 'large-v2', 'large-v3', 'large-v3-turbo']
 const DEFAULT_MODELS = ['base', 'large-v3', 'large-v3-turbo']
+const MODELS_STORAGE_KEY = 'stt:selectedModels'
+
+// localStorage 에서 모델 선택 복원(없거나 깨졌으면 기본값). 현재 지원하는 모델만 통과시킨다.
+const loadSelectedModels = () => {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(MODELS_STORAGE_KEY))
+    if (Array.isArray(parsed)) {
+      const valid = parsed.filter((m) => FW_MODELS.includes(m))
+      if (valid.length) return valid
+    }
+  } catch { /* 무시: 기본값 사용 */ }
+  return DEFAULT_MODELS
+}
 
 const pad = (n) => String(n).padStart(2, '0')
 
@@ -44,8 +57,8 @@ export default function App() {
   const [audioUrl, setAudioUrl] = useState('')
   const [micError, setMicError] = useState('')
 
-  // 모델 비교 상태
-  const [selectedModels, setSelectedModels] = useState(DEFAULT_MODELS)
+  // 모델 비교 상태 (선택은 localStorage 에 영속화)
+  const [selectedModels, setSelectedModels] = useState(loadSelectedModels)
   const [ranModels, setRanModels] = useState([])     // 실제 변환 실행한 모델(렌더 순서 고정)
   const [status, setStatus] = useState({})           // { [model]: 'loading'|'done'|'error' }
   const [results, setResults] = useState({})         // { [model]: {text,seconds,chars}|{error} }
@@ -66,6 +79,11 @@ export default function App() {
     }, 1000)
     return () => clearInterval(timer)
   }, [])
+
+  // 모델 선택이 바뀔 때마다 localStorage 에 저장(새로고침/재방문 시 복원)
+  useEffect(() => {
+    try { localStorage.setItem(MODELS_STORAGE_KEY, JSON.stringify(selectedModels)) } catch { /* 무시 */ }
+  }, [selectedModels])
 
   const goStep = (n) => setStep(n)
 
